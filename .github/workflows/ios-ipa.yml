@@ -1,0 +1,1134 @@
+name: Build iOS IPA
+
+# ============================================================================
+# 刘晓艳行动 / Godot 4.5.1 → iOS IPA
+#
+# 设计目标：
+#   1. 全部在 GitHub 自带的 macOS runner 上完成，本地 Windows 不需要 Mac。
+#   2. 证书、P12 密码、描述文件、Team ID、Bundle ID 全部来自 GitHub Secrets，
+#      仓库里不出现任何证书或私钥。
+#   3. 流程与旧「错题管理工作台」的云打包方案保持一致：
+#      拉源码 → Godot 导出 Xcode 工程 → xcodebuild archive → 手动签名 → 导出 IPA
+#      → actions/upload-artifact 上传产物。
+#
+# 触发方式：
+#   - 手动：Actions → Build iOS IPA → Run workflow
+#   - 打 tag：git tag ios-v1.0.0 && git push origin ios-v1.0.0
+# ============================================================================
+
+on:
+  workflow_dispatch:
+    inputs:
+      bundle_id:
+        description: "临时覆盖 Bundle ID（留空则使用 Secrets.BUNDLE_ID）"
+        required: false
+        default: ""
+      export_method:
+        description: "导出方式（auto 会按描述文件类型自动判断）"
+        required: true
+        default: "auto"
+        type: choice
+        options:
+          - auto
+          - development
+          - ad-hoc
+          - app-store
+          - enterprise
+      godot_version:
+        description: "Godot 版本"
+        required: true
+        default: "4.5.1"
+      project_dir:
+        description: "Godot 项目目录（相对仓库根目录）"
+        required: true
+        default: "godot"
+      export_preset:
+        description: "Godot iOS 导出预设名称"
+        required: true
+        default: "iOS"
+      export_name:
+        description: "Xcode 工程 / 二进制名称（不要用中文、空格）"
+        required: true
+        default: "LiuXiaoyanAction"
+  push:
+    tags:
+      - "ios-v*"
+
+permissions:
+  contents: read
+
+# 同一分支 / tag 只保留最后一次构建，避免旧任务占用 macOS runner。
+concurrency:
+  group: ios-ipa-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  # 以下值在手动触发时来自 inputs；tag 触发时使用默认值。
+  GODOT_VERSION: ${{ inputs.godot_version || '4.5.1' }}
+  PROJECT_DIR: ${{ inputs.project_dir || 'godot' }}
+  EXPORT_PRESET: ${{ inputs.export_preset || 'iOS' }}
+  EXPORT_NAME: ${{ inputs.export_name || 'LiuXiaoyanAction' }}
+  BUNDLE_ID: ${{ inputs.bundle_id || secrets.BUNDLE_ID }}
+  APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+  EXPORT_METHOD_INPUT: ${{ inputs.export_method || 'auto' }}
+  # 2 = iPhone & iPad；如果只想做 iPad-only，改成 1。
+  TARGETED_DEVICE_FAMILY: "2"
+
+jobs:
+  build:
+    name: Godot → Xcode → IPA
+    runs-on: macos-15
+    timeout-minutes: 90
+
+    steps:
+      # ----------------------------------------------------------------------
+      # 1. 拉取源码
+      # ----------------------------------------------------------------------
+      - name: 拉取源码
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      # ----------------------------------------------------------------------
+      # 2. 检查 Secrets / 项目结构 / Bundle ID 格式
+      #    这里尽早失败，避免 macos runner 跑了十几分钟后才报签名错误。
+      # ----------------------------------------------------------------------
+      - name: 校验构建配置
+        shell: bash
+        env:
+          BUILD_CERTIFICATE_BASE64: ${{ secrets.BUILD_CERTIFICATE_BASE64 }}
+          P12_PASSWORD: ${{ secrets.P12_PASSWORD }}
+          BUILD_PROVISION_PROFILE_BASE64: ${{ secrets.BUILD_PROVISION_PROFILE_BASE64 }}
+          KEYCHAIN_PASSWORD: ${{ secrets.KEYCHAIN_PASSWORD }}
+        run: |
+          set -euo pipefail
+
+          echo "== 构建配置检查 =="
+          FAIL=0
+          for NAME in BUILD_CERTIFICATE_BASE64 P12_PASSWORD BUILD_PROVISION_PROFILE_BASE64 KEYCHAIN_PASSWORD APPLE_TEAM_ID BUNDLE_ID; do
+            VALUE="${!NAME:-}"
+            if [ -z "$VALUE" ]; then
+              echo "::error::缺少必需 Secret：${NAME}"
+              FAIL=1
+            fi
+          done
+          [ "$FAIL" -eq 0 ] || exit 1
+
+          if ! [[ "$APPLE_TEAM_ID" =~ ^[A-Z0-9]{10}$ ]]; then
+            echo "::error::APPLE_TEAM_ID 必须是 10 位大写字母/数字，当前值长度=${#APPLE_TEAM_ID}"
+            exit 1
+          fi
+
+          # Bundle ID 只允许字母、数字、点、连字符，且不能以点/连字符开头结尾。
+          if ! [[ "$BUNDLE_ID" =~ ^[A-Za-z0-9][A-Za-z0-9.-]*[A-Za-z0-9]$ ]]; then
+            echo "::error::BUNDLE_ID 格式不合法：${BUNDLE_ID}"
+            exit 1
+          fi
+          if [[ "$BUNDLE_ID" == *".."* ]]; then
+            echo "::error::BUNDLE_ID 不能包含连续的点：${BUNDLE_ID}"
+            exit 1
+          fi
+
+          if ! [[ "$EXPORT_NAME" =~ ^[A-Za-z0-9_][A-Za-z0-9._-]*$ ]]; then
+            echo "::error::EXPORT_NAME 只能包含字母、数字、下划线、点、连字符：${EXPORT_NAME}"
+            exit 1
+          fi
+
+          if [ ! -f "${PROJECT_DIR}/project.godot" ]; then
+            echo "::error::找不到 ${PROJECT_DIR}/project.godot"
+            exit 1
+          fi
+          if [ ! -f "${PROJECT_DIR}/export_presets.cfg" ]; then
+            echo "::error::找不到 ${PROJECT_DIR}/export_presets.cfg"
+            exit 1
+          fi
+          if ! grep -Eq "^name[[:space:]]*=[[:space:]]*\"${EXPORT_PRESET}\"[[:space:]]*$" "${PROJECT_DIR}/export_presets.cfg"; then
+            echo "::error::export_presets.cfg 中没有名为 ${EXPORT_PRESET} 的预设，请先添加 iOS 预设。"
+            exit 1
+          fi
+
+          echo "Godot 版本：${GODOT_VERSION}"
+          echo "项目目录：${PROJECT_DIR}"
+          echo "导出预设：${EXPORT_PRESET}"
+          echo "导出名称：${EXPORT_NAME}"
+          echo "Bundle ID：${BUNDLE_ID}"
+          echo "Team ID：${APPLE_TEAM_ID}"
+          echo "目标设备族：${TARGETED_DEVICE_FAMILY}（1=iPad，2=iPhone+iPad）"
+          echo
+          echo "== Xcode 版本 =="
+          xcodebuild -version
+          sw_vers
+
+      # ----------------------------------------------------------------------
+      # 3. 缓存 Godot 编辑器与导出模板
+      #    导出模板 tpz 约 1.3 GB，缓存后可以显著缩短后续构建时间。
+      # ----------------------------------------------------------------------
+      - name: 缓存 Godot 与导出模板
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/godot
+            ~/Library/Application Support/Godot/export_templates
+          key: godot-${{ runner.os }}-${{ env.GODOT_VERSION }}-v1
+
+      # ----------------------------------------------------------------------
+      # 4. 安装 Godot 4.5.1 + 官方导出模板
+      # ----------------------------------------------------------------------
+      - name: 安装 Godot 与 iOS 导出模板
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          GODOT_DIR="$HOME/godot"
+          GODOT_BIN="$GODOT_DIR/Godot.app/Contents/MacOS/Godot"
+          TEMPLATE_DIR="$HOME/Library/Application Support/Godot/export_templates/${GODOT_VERSION}.stable"
+
+          # 4.1 Godot 编辑器
+          if [ ! -x "$GODOT_BIN" ]; then
+            echo "下载 Godot ${GODOT_VERSION}..."
+            mkdir -p "$GODOT_DIR"
+            curl -fL --retry 5 --retry-delay 3 \
+              -o "$RUNNER_TEMP/godot.zip" \
+              "https://github.com/godotengine/godot/releases/download/${GODOT_VERSION}-stable/Godot_v${GODOT_VERSION}-stable_macos.universal.zip"
+            ditto -x -k "$RUNNER_TEMP/godot.zip" "$GODOT_DIR"
+            chmod +x "$GODOT_BIN" 2>/dev/null || true
+            xattr -dr com.apple.quarantine "$GODOT_DIR/Godot.app" 2>/dev/null || true
+          fi
+
+          [ -x "$GODOT_BIN" ] || { echo "::error::Godot 可执行文件不存在：$GODOT_BIN"; exit 1; }
+          echo "Godot 版本：$("$GODOT_BIN" --version)"
+
+          # 4.2 导出模板（只检查 ios.zip，避免缓存不完整时误判）
+          if [ ! -f "$TEMPLATE_DIR/ios.zip" ]; then
+            echo "下载 Godot ${GODOT_VERSION} 导出模板（约 1.3 GB）..."
+            mkdir -p "$TEMPLATE_DIR"
+            curl -fL --retry 5 --retry-delay 3 \
+              -o "$RUNNER_TEMP/godot_templates.tpz" \
+              "https://github.com/godotengine/godot/releases/download/${GODOT_VERSION}-stable/Godot_v${GODOT_VERSION}-stable_export_templates.tpz"
+            rm -rf "$RUNNER_TEMP/godot_templates"
+            mkdir -p "$RUNNER_TEMP/godot_templates"
+            unzip -q "$RUNNER_TEMP/godot_templates.tpz" -d "$RUNNER_TEMP/godot_templates"
+            cp -R "$RUNNER_TEMP/godot_templates/templates/." "$TEMPLATE_DIR/"
+          fi
+
+          [ -f "$TEMPLATE_DIR/ios.zip" ] || { echo "::error::iOS 导出模板缺失：$TEMPLATE_DIR/ios.zip"; exit 1; }
+          echo "iOS 导出模板：$(du -h "$TEMPLATE_DIR/ios.zip" | awk '{print $1}')"
+
+          {
+            echo "GODOT_BIN=$GODOT_BIN"
+            echo "GODOT_TEMPLATE_DIR=$TEMPLATE_DIR"
+          } >> "$GITHUB_ENV"
+
+      # ----------------------------------------------------------------------
+      # 5. 导入 Godot 资源
+      #    iOS 打包前必须先用 headless 模式完成 .import / .godot 缓存生成，
+      #    否则导出的 Xcode 工程可能缺少纹理、音频或字体。
+      # ----------------------------------------------------------------------
+      - name: 导入 Godot 资源
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$PROJECT_DIR"
+          "$GODOT_BIN" --headless --path . --import 2>&1 | tee "$RUNNER_TEMP/godot_import.log"
+          echo "Godot 资源导入完成。"
+
+      # ----------------------------------------------------------------------
+      # 6. 离线运行依赖审计（硬校验）
+      #
+      #    玩法逻辑已全部内置为 GDScript（godot/scripts/bridge_core）。
+      #    iOS 沙盒禁止 fork/exec 与常驻本地 HTTP 服务，因此这里一旦发现
+      #    残留的外部进程 / 本地服务调用就直接失败，防止回归。
+      # ----------------------------------------------------------------------
+      - name: 离线运行依赖审计
+        id: runtime_audit
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          {
+            echo "### 离线运行依赖审计"
+            echo
+
+            if grep -RIn --include='*.gd' -E 'OS\.create_process|OS\.execute\(|127\.0\.0\.1|localhost|HTTPRequest|HTTPClient' "$PROJECT_DIR" > "$RUNNER_TEMP/native_bridge_hits.txt" 2>/dev/null; then
+              echo "> ❌ **检测到外部子进程或本地 HTTP 服务依赖，iOS 沙盒无法运行。**"
+              echo "> 请把相关逻辑改为 GDScript 内置实现。"
+              echo
+              echo '```'
+              head -20 "$RUNNER_TEMP/native_bridge_hits.txt"
+              echo '```'
+              echo
+              echo "::error::检测到外部子进程/本地 HTTP 服务依赖，请改为内置实现后再打包。"
+              echo "native_bridge=1" >> "$GITHUB_OUTPUT"
+              exit 1
+            fi
+            echo "✅ 未发现外部子进程 / 本地 HTTP 服务依赖，玩法为纯单机内置实现。"
+            echo
+
+            echo "内置玩法模块："
+            echo '```'
+            ls -1 "$PROJECT_DIR/scripts/bridge_core" 2>/dev/null || true
+            echo '```'
+            echo
+
+            if grep -RIn --include='*.gd' 'JavaScriptBridge' "$PROJECT_DIR" > "$RUNNER_TEMP/js_bridge_hits.txt" 2>/dev/null; then
+              echo "检测到 JavaScriptBridge 调用（仅 Web 导出使用；iOS 原生走 GDScript 内置实现）："
+              echo '```'
+              head -10 "$RUNNER_TEMP/js_bridge_hits.txt"
+              echo '```'
+            fi
+
+            echo
+            if grep -RIn --include='*.gd' -E 'FileAccess\.open\("res://|DirAccess\.(make_dir|remove).*"res://' "$PROJECT_DIR" > "$RUNNER_TEMP/res_write_hits.txt" 2>/dev/null; then
+              echo "> ⚠️ 检测到可能写入 res:// 的代码；iOS 的 res:// 是只读的，存档必须使用 user://。"
+              echo '```'
+              head -10 "$RUNNER_TEMP/res_write_hits.txt"
+              echo '```'
+            else
+              echo "未发现明显的 res:// 写入。"
+            fi
+
+            echo
+            echo "横屏设置（project.godot）："
+            echo '```'
+            grep -nE 'handheld/orientation|window/stretch|viewport_width|viewport_height' "$PROJECT_DIR/project.godot" || true
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          echo "native_bridge=0" >> "$GITHUB_OUTPUT"
+
+      # ----------------------------------------------------------------------
+      # 7. 导入证书 / 描述文件，并校验 Bundle ID、Team ID、证书、设备
+      #
+      #    产出环境变量：
+      #      PROFILE_UUID / PROFILE_NAME / SIGN_PROFILE_NAME
+      #      SIGN_IDENTITY_RELEASE / SIGN_IDENTITY_DEBUG
+      #      EXPORT_METHOD
+      # ----------------------------------------------------------------------
+      - name: 导入签名材料并校验
+        id: signing
+        shell: bash
+        env:
+          BUILD_CERTIFICATE_BASE64: ${{ secrets.BUILD_CERTIFICATE_BASE64 }}
+          P12_PASSWORD: ${{ secrets.P12_PASSWORD }}
+          BUILD_PROVISION_PROFILE_BASE64: ${{ secrets.BUILD_PROVISION_PROFILE_BASE64 }}
+          KEYCHAIN_PASSWORD: ${{ secrets.KEYCHAIN_PASSWORD }}
+          EXPORT_METHOD_OVERRIDE: ${{ env.EXPORT_METHOD_INPUT }}
+          PROFILE_SPECIFIER_OVERRIDE: ${{ secrets.PROVISIONING_PROFILE_SPECIFIER }}
+          IDENTITY_OVERRIDE: ${{ secrets.CODE_SIGN_IDENTITY }}
+        run: |
+          set -euo pipefail
+
+          CERT_PATH="$RUNNER_TEMP/build_certificate.p12"
+          PROFILE_PATH="$RUNNER_TEMP/build_profile.mobileprovision"
+          PROFILE_PLIST="$RUNNER_TEMP/build_profile.plist"
+          KEYCHAIN_PATH="$RUNNER_TEMP/app-signing.keychain-db"
+
+          # 7.1 解码 Secrets（用 Python 避免 macOS/BSD base64 参数差异）
+          python3 - "$CERT_PATH" "$PROFILE_PATH" <<'PY'
+          import base64, os, sys
+          with open(sys.argv[1], 'wb') as f:
+              f.write(base64.b64decode(os.environ['BUILD_CERTIFICATE_BASE64']))
+          with open(sys.argv[2], 'wb') as f:
+              f.write(base64.b64decode(os.environ['BUILD_PROVISION_PROFILE_BASE64']))
+          PY
+          chmod 600 "$CERT_PATH" "$PROFILE_PATH"
+          [ -s "$CERT_PATH" ] || { echo "::error::P12 解码后为空，请检查 BUILD_CERTIFICATE_BASE64"; exit 1; }
+          [ -s "$PROFILE_PATH" ] || { echo "::error::mobileprovision 解码后为空，请检查 BUILD_PROVISION_PROFILE_BASE64"; exit 1; }
+
+          echo "P12 大小：$(du -h "$CERT_PATH" | awk '{print $1}')"
+          echo "描述文件大小：$(du -h "$PROFILE_PATH" | awk '{print $1}')"
+
+          # 7.2 临时 keychain
+          security create-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
+          security set-keychain-settings -lut 21600 "$KEYCHAIN_PATH"
+          security unlock-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
+
+          # 7.3 导入 P12（证书 + 私钥）
+          security import "$CERT_PATH" -P "$P12_PASSWORD" -A -t cert -f pkcs12 -k "$KEYCHAIN_PATH" >/dev/null
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH" >/dev/null
+
+          # 7.4 把临时 keychain 加入搜索列表
+          EXISTING_KEYCHAINS=$(security list-keychains -d user | sed -E 's/^[[:space:]]*//; s/"//g')
+          # shellcheck disable=SC2086
+          security list-keychains -d user -s "$KEYCHAIN_PATH" $EXISTING_KEYCHAINS
+          security unlock-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
+
+          # 7.5 解析 mobileprovision，并做严格校验
+          security cms -D -i "$PROFILE_PATH" > "$PROFILE_PLIST"
+          python3 - "$PROFILE_PLIST" "$APPLE_TEAM_ID" "$BUNDLE_ID" "$GITHUB_ENV" <<'PY'
+          import datetime
+          import hashlib
+          import json
+          import os
+          import plistlib
+          import sys
+
+          plist_path, team_id, bundle_id, github_env = sys.argv[1:5]
+          with open(plist_path, 'rb') as f:
+              profile = plistlib.load(f)
+
+          uuid = str(profile.get('UUID', '')).strip()
+          name = str(profile.get('Name', '')).strip()
+          teams = profile.get('TeamIdentifier', []) or []
+          entitlements = profile.get('Entitlements', {}) or {}
+          app_id = str(entitlements.get('application-identifier', '')).strip()
+          expiration = profile.get('ExpirationDate')
+          devices = profile.get('ProvisionedDevices', []) or []
+          all_devices = bool(profile.get('ProvisionsAllDevices', False))
+          get_task_allow = bool(entitlements.get('get-task-allow', False))
+          cert_shas = [hashlib.sha1(c).hexdigest() for c in (profile.get('DeveloperCertificates', []) or [])]
+
+          errors = []
+          if not uuid:
+              errors.append('描述文件缺少 UUID')
+          if not name:
+              errors.append('描述文件缺少 Name')
+          if '\n' in name:
+              errors.append('描述文件 Name 含换行符，无法安全写入环境变量')
+          if team_id not in teams:
+              errors.append(f'描述文件 TeamIdentifier={teams} 不包含 Secret APPLE_TEAM_ID={team_id}')
+
+          expected_app_id = f'{team_id}.{bundle_id}'
+          if app_id != expected_app_id:
+              # 支持通配符描述文件，例如 TEAMID.com.example.*
+              wildcard_ok = app_id.endswith('.*') and expected_app_id.startswith(app_id[:-1])
+              if not wildcard_ok:
+                  errors.append(
+                      f'描述文件 application-identifier={app_id!r} 与 Bundle ID={bundle_id!r} / Team ID={team_id!r} 不匹配；'
+                      f'期望 {expected_app_id!r} 或通配符 {team_id}.<prefix>.*'
+                  )
+
+          if expiration is None:
+              errors.append('描述文件缺少 ExpirationDate')
+          else:
+              now = datetime.datetime.now(datetime.timezone.utc)
+              if expiration.tzinfo is None:
+                  expiration = expiration.replace(tzinfo=datetime.timezone.utc)
+              if expiration <= now:
+                  errors.append(f'描述文件已过期：{expiration.isoformat()}')
+
+          # 按描述文件能力推断导出方式
+          if all_devices:
+              method = 'enterprise'
+          elif get_task_allow:
+              method = 'development'
+          elif devices:
+              method = 'ad-hoc'
+          else:
+              method = 'app-store'
+
+          if method in ('development', 'ad-hoc') and not devices:
+              errors.append(f'{method} 描述文件没有 ProvisionedDevices，无法安装到 iPad')
+
+          if errors:
+              print('\n'.join('ERROR: ' + e for e in errors), file=sys.stderr)
+              sys.exit(1)
+
+          with open(github_env, 'a', encoding='utf-8') as f:
+              f.write(f'PROFILE_UUID={uuid}\n')
+              f.write(f'PROFILE_NAME={name}\n')
+              f.write(f'PROFILE_APP_ID={app_id}\n')
+              f.write(f'PROFILE_METHOD={method}\n')
+              f.write(f'PROFILE_EXPIRATION={expiration.isoformat()}\n')
+              f.write(f'PROFILE_DEVICE_COUNT={len(devices)}\n')
+              f.write('PROFILE_CERT_SHAS=' + ' '.join(cert_shas) + '\n')
+
+          print(f'描述文件：{name}')
+          print(f'UUID：{uuid}')
+          print(f'App ID：{app_id}')
+          print(f'Team ID：{teams}')
+          print(f'有效期至：{expiration.isoformat()}')
+          print(f'类型推断：{method}')
+          print(f'已注册设备数：{len(devices)}')
+          print(f'描述文件内证书数：{len(cert_shas)}')
+          PY
+
+          # 7.6 选择签名证书
+          IDENTITIES=$(security find-identity -v -p codesigning "$KEYCHAIN_PATH")
+          echo "== 可用签名身份 =="
+          echo "$IDENTITIES"
+
+          if ! echo "$IDENTITIES" | grep -qE '"[^"]+"'; then
+            echo "::error::Keychain 中没有可用的 codesigning identity。"
+            echo "请确认：P12 同时包含证书和私钥、P12_PASSWORD 正确、Mac 上有 Apple WWDR 中间证书。"
+            exit 1
+          fi
+
+          DIST_ID=$(echo "$IDENTITIES" | grep -E '"(Apple Distribution|iPhone Distribution)' | head -n1 | sed -E 's/.*"([^"]+)".*/\1/' || true)
+          DEV_ID=$(echo "$IDENTITIES" | grep -E '"(Apple Development|iPhone Developer)' | head -n1 | sed -E 's/.*"([^"]+)".*/\1/' || true)
+
+          METHOD="$PROFILE_METHOD"
+          if [ "${EXPORT_METHOD_OVERRIDE:-auto}" != "auto" ] && [ -n "${EXPORT_METHOD_OVERRIDE:-}" ]; then
+            if [ "$EXPORT_METHOD_OVERRIDE" != "$PROFILE_METHOD" ]; then
+              echo "::error::手动指定 export_method=${EXPORT_METHOD_OVERRIDE}，但描述文件类型是 ${PROFILE_METHOD}。"
+              echo "请使用与描述文件匹配的导出方式，或把 workflow input 改为 auto。"
+              exit 1
+            fi
+            METHOD="$EXPORT_METHOD_OVERRIDE"
+          fi
+
+          if [ -n "${IDENTITY_OVERRIDE:-}" ]; then
+            SIGN_IDENTITY="$IDENTITY_OVERRIDE"
+            echo "使用 Secret CODE_SIGN_IDENTITY 覆盖证书：$SIGN_IDENTITY"
+          elif [ "$METHOD" = "development" ]; then
+            SIGN_IDENTITY="${DEV_ID:-$DIST_ID}"
+          else
+            SIGN_IDENTITY="${DIST_ID:-$DEV_ID}"
+          fi
+
+          if [ -z "$SIGN_IDENTITY" ]; then
+            echo "::error::找不到合适的签名证书。"
+            exit 1
+          fi
+          if ! echo "$IDENTITIES" | grep -Fq "\"$SIGN_IDENTITY\""; then
+            echo "::error::证书不存在于当前 Keychain：$SIGN_IDENTITY"
+            exit 1
+          fi
+          if ! echo "$SIGN_IDENTITY" | grep -Fq "($APPLE_TEAM_ID)"; then
+            echo "::error::证书 Team ID 与 APPLE_TEAM_ID=${APPLE_TEAM_ID} 不一致：$SIGN_IDENTITY"
+            exit 1
+          fi
+          if [ "$METHOD" != "development" ] && [ -z "$DIST_ID" ]; then
+            echo "::error::${METHOD} 导出必须使用 Apple Distribution / iPhone Distribution 证书，当前 P12 只有开发证书。"
+            exit 1
+          fi
+
+          # 7.7 校验当前证书是否包含在描述文件的 DeveloperCertificates 中
+          CERT_SHA1=$(security find-certificate -c "$SIGN_IDENTITY" -p "$KEYCHAIN_PATH" 2>/dev/null \
+            | /usr/bin/openssl x509 -noout -fingerprint -sha1 2>/dev/null \
+            | sed -E 's/.*=//; s/://g' \
+            | tr 'A-F' 'a-f' || true)
+          if [ -n "$CERT_SHA1" ] && [ -n "${PROFILE_CERT_SHAS:-}" ]; then
+            FOUND=0
+            for SHA in $PROFILE_CERT_SHAS; do
+              if [ "$SHA" = "$CERT_SHA1" ]; then FOUND=1; break; fi
+            done
+            if [ "$FOUND" -ne 1 ]; then
+              echo "::error::证书 ${SIGN_IDENTITY} 不在描述文件的 DeveloperCertificates 中。"
+              echo "请在 Apple Developer 后台重新生成描述文件，并勾选这张证书。"
+              echo "证书 SHA1：$CERT_SHA1"
+              echo "描述文件内 SHA1：$PROFILE_CERT_SHAS"
+              exit 1
+            fi
+            echo "证书与描述文件匹配：$CERT_SHA1"
+          fi
+
+          # 7.8 安装描述文件（Xcode 手动签名按 UUID 查找）
+          SIGN_PROFILE_NAME="${PROFILE_SPECIFIER_OVERRIDE:-$PROFILE_NAME}"
+          if [ -n "${PROFILE_SPECIFIER_OVERRIDE:-}" ] && [ "$PROFILE_SPECIFIER_OVERRIDE" != "$PROFILE_NAME" ]; then
+            echo "::warning::PROVISIONING_PROFILE_SPECIFIER=${PROFILE_SPECIFIER_OVERRIDE} 与描述文件 Name=${PROFILE_NAME} 不一致；如果归档失败，请删除这个 Secret 让 workflow 自动推导。"
+          fi
+          mkdir -p "$HOME/Library/MobileDevice/Provisioning Profiles"
+          mkdir -p "$HOME/Library/Developer/Xcode/UserData/Provisioning Profiles"
+          cp "$PROFILE_PATH" "$HOME/Library/MobileDevice/Provisioning Profiles/${PROFILE_UUID}.mobileprovision"
+          cp "$PROFILE_PATH" "$HOME/Library/Developer/Xcode/UserData/Provisioning Profiles/${PROFILE_UUID}.mobileprovision"
+
+          {
+            echo "KEYCHAIN_PATH=$KEYCHAIN_PATH"
+            echo "PROFILE_PATH=$PROFILE_PATH"
+            echo "SIGN_PROFILE_NAME=$SIGN_PROFILE_NAME"
+            echo "SIGN_IDENTITY=$SIGN_IDENTITY"
+            echo "SIGN_IDENTITY_RELEASE=${DIST_ID:-$SIGN_IDENTITY}"
+            echo "SIGN_IDENTITY_DEBUG=${DEV_ID:-$SIGN_IDENTITY}"
+            echo "EXPORT_METHOD=$METHOD"
+          } >> "$GITHUB_ENV"
+
+          {
+            echo "### 签名配置"
+            echo
+            echo "| 项目 | 值 |"
+            echo "| --- | --- |"
+            echo "| Bundle ID | \`${BUNDLE_ID}\` |"
+            echo "| Team ID | \`${APPLE_TEAM_ID}\` |"
+            echo "| 描述文件 | \`${PROFILE_NAME}\` |"
+            echo "| 描述文件 UUID | \`${PROFILE_UUID}\` |"
+            echo "| 导出方式 | \`${METHOD}\` |"
+            echo "| 签名证书 | \`${SIGN_IDENTITY}\` |"
+            echo "| 设备数 | \`${PROFILE_DEVICE_COUNT}\` |"
+            echo "| 到期时间 | \`${PROFILE_EXPIRATION}\` |"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      # ----------------------------------------------------------------------
+      # 8. 把动态签名信息写回 Godot iOS 导出预设
+      #
+      #    只修改 runner 上的临时 checkout，不会提交回仓库。
+      #    Godot 会据此生成 CODE_SIGN_STYLE=Manual、DEVELOPMENT_TEAM、
+      #    PROVISIONING_PROFILE_SPECIFIER、PROVISIONING_PROFILE 等 Xcode 设置。
+      # ----------------------------------------------------------------------
+      - name: 写入 iOS 导出预设
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import configparser
+          import os
+          import sys
+
+          project_dir = os.environ['PROJECT_DIR']
+          preset_name = os.environ['EXPORT_PRESET']
+          path = os.path.join(project_dir, 'export_presets.cfg')
+
+          parser = configparser.ConfigParser(
+              interpolation=None,
+              strict=False,
+              allow_no_value=True,
+              delimiters=('=',),
+          )
+          parser.optionxform = str
+          with open(path, encoding='utf-8') as f:
+              parser.read_file(f)
+
+          preset_section = None
+          for section in parser.sections():
+              if section.endswith('.options'):
+                  continue
+              if parser.has_option(section, 'name'):
+                  current = parser.get(section, 'name').strip().strip('"')
+                  if current == preset_name:
+                      preset_section = section
+                      break
+
+          if preset_section is None:
+              sys.exit(f'找不到导出预设 {preset_name!r}')
+
+          options_section = preset_section + '.options'
+          if not parser.has_section(options_section):
+              parser.add_section(options_section)
+
+          def q(value: str) -> str:
+              return '"' + value.replace('\\', '\\\\').replace('"', '\\"') + '"'
+
+          method_map = {
+              'app-store': 0,
+              'development': 1,
+              'ad-hoc': 2,
+              'enterprise': 3,
+          }
+          method = os.environ['EXPORT_METHOD']
+          godot_method = method_map[method]
+
+          # preset 级别
+          parser.set(preset_section, 'export_filter', q('all_resources'))
+          parser.set(preset_section, 'include_filter', q('*.json,*.txt'))
+          parser.set(preset_section, 'exclude_filter', q(''))
+          parser.set(preset_section, 'export_path', q(f'build/ios/{os.environ["EXPORT_NAME"]}.xcodeproj'))
+          parser.set(preset_section, 'script_export_mode', '2')
+
+          # options 级别：Bundle / Team / 签名
+          parser.set(options_section, 'application/app_store_team_id', q(os.environ['APPLE_TEAM_ID']))
+          parser.set(options_section, 'application/bundle_identifier', q(os.environ['BUNDLE_ID']))
+          parser.set(options_section, 'application/export_method_debug', str(godot_method))
+          parser.set(options_section, 'application/export_method_release', str(godot_method))
+          parser.set(options_section, 'application/code_sign_identity_debug', q(os.environ['SIGN_IDENTITY_DEBUG']))
+          parser.set(options_section, 'application/code_sign_identity_release', q(os.environ['SIGN_IDENTITY_RELEASE']))
+          parser.set(options_section, 'application/provisioning_profile_uuid_debug', q(os.environ['PROFILE_UUID']))
+          parser.set(options_section, 'application/provisioning_profile_uuid_release', q(os.environ['PROFILE_UUID']))
+          parser.set(options_section, 'application/provisioning_profile_specifier_debug', q(os.environ['SIGN_PROFILE_NAME']))
+          parser.set(options_section, 'application/provisioning_profile_specifier_release', q(os.environ['SIGN_PROFILE_NAME']))
+          parser.set(options_section, 'application/export_project_only', 'false')
+          parser.set(options_section, 'application/delete_old_export_files_unconditionally', 'true')
+
+          # iOS 设备 / 横屏 / 离线
+          parser.set(options_section, 'application/targeted_device_family', os.environ['TARGETED_DEVICE_FAMILY'])
+          parser.set(options_section, 'application/min_ios_version', q('13.0'))
+          # iOS 只支持 arm64（Godot 4.5 的 iOS 平台没有 x86_64 选项）。
+          parser.set(options_section, 'architectures/arm64', 'true')
+          parser.set(options_section, 'capabilities/access_wifi', 'false')
+          parser.set(options_section, 'user_data/accessible_from_files_app', 'true')
+
+          # 不在这里塞 additional_plist_content；横屏等 Info.plist 键在导出后统一修正，
+          # 避免和 Godot 模板里已有的 <key> 重复。
+          parser.set(options_section, 'application/additional_plist_content', q(''))
+
+          # App Store 1024 图标：若预设为空，回退到 project.godot 的 config/icon。
+          current_icon = parser.get(options_section, 'icons/icon_1024x1024', fallback='').strip().strip('"')
+          if not current_icon:
+              icon = 'res://assets/branding/demulan-emblem-v17.png'
+              project_file = os.path.join(project_dir, 'project.godot')
+              if os.path.exists(project_file):
+                  for line in open(project_file, encoding='utf-8'):
+                      if line.strip().startswith('config/icon='):
+                          icon = line.split('=', 1)[1].strip().strip('"')
+                          break
+              parser.set(options_section, 'icons/icon_1024x1024', q(icon))
+
+          with open(path, 'w', encoding='utf-8') as f:
+              parser.write(f)
+
+          print(f'已更新 {path} → preset={preset_section}, method={method}, bundle={os.environ["BUNDLE_ID"]}')
+          PY
+
+          # 复查关键字段，避免 configparser 写坏或字段缺失。
+          # configparser 输出会规范化成 `key = value`（等号两侧有空格），
+          # 所以这里用 Python 重新读取校验，而不是用 grep 匹配固定格式。
+          python3 - "${PROJECT_DIR}/export_presets.cfg" "$EXPORT_PRESET" <<'PY'
+          import configparser
+          import os
+          import sys
+
+          path, preset_name = sys.argv[1:3]
+          parser = configparser.ConfigParser(
+              interpolation=None, strict=False, allow_no_value=True, delimiters=('=',),
+          )
+          parser.optionxform = str
+          with open(path, encoding='utf-8') as f:
+              parser.read_file(f)
+
+          section = None
+          for s in parser.sections():
+              if s.endswith('.options'):
+                  continue
+              if parser.has_option(s, 'name') and parser.get(s, 'name').strip().strip('"') == preset_name:
+                  section = s
+                  break
+          if section is None:
+              sys.exit(f'ERROR: 找不到预设 {preset_name!r}')
+
+          options = section + '.options'
+
+          def expect(key, want):
+              got = parser.get(options, key, fallback='').strip().strip('"')
+              if got != want:
+                  sys.exit(f'ERROR: {key}={got!r}，期望 {want!r}')
+              print(f'{key} = {got}')
+
+          print('== iOS 预设关键字段 ==')
+          expect('application/bundle_identifier', os.environ['BUNDLE_ID'])
+          expect('application/app_store_team_id', os.environ['APPLE_TEAM_ID'])
+          expect('application/provisioning_profile_uuid_release', os.environ['PROFILE_UUID'])
+          expect('application/code_sign_identity_release', os.environ['SIGN_IDENTITY_RELEASE'])
+          expect('application/targeted_device_family', os.environ['TARGETED_DEVICE_FAMILY'])
+          print('iOS 预设关键字段复查通过。')
+          PY
+
+      # ----------------------------------------------------------------------
+      # 9. Godot 导出 iOS Xcode 工程
+      # ----------------------------------------------------------------------
+      - name: Godot 导出 Xcode 工程
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$PROJECT_DIR"
+
+          rm -rf build/ios
+          mkdir -p build/ios
+          EXPORT_PATH="build/ios/${EXPORT_NAME}.xcodeproj"
+
+          echo "导出 Xcode 工程：$EXPORT_PATH"
+          "$GODOT_BIN" --headless --path . --export-release "$EXPORT_PRESET" "$EXPORT_PATH" \
+            2>&1 | tee "$RUNNER_TEMP/godot_export.log"
+
+          [ -d "$EXPORT_PATH" ] || { echo "::error::Godot 没有生成 Xcode 工程：$EXPORT_PATH"; exit 1; }
+          PBXPROJ=$(find "$EXPORT_PATH" -maxdepth 2 -name project.pbxproj | head -n1)
+          [ -n "$PBXPROJ" ] || { echo "::error::找不到 project.pbxproj"; exit 1; }
+
+          echo "== Xcode 工程签名设置 =="
+          grep -nE 'PRODUCT_BUNDLE_IDENTIFIER|DEVELOPMENT_TEAM|CODE_SIGN_STYLE|PROVISIONING_PROFILE' "$PBXPROJ" | head -n 30
+
+          grep -Fq "PRODUCT_BUNDLE_IDENTIFIER = ${BUNDLE_ID};" "$PBXPROJ" \
+            || { echo "::error::Xcode 工程 Bundle ID 未写入：${BUNDLE_ID}"; exit 1; }
+          grep -Fq "DEVELOPMENT_TEAM = ${APPLE_TEAM_ID};" "$PBXPROJ" \
+            || { echo "::error::Xcode 工程 Team ID 未写入：${APPLE_TEAM_ID}"; exit 1; }
+          # 模板里 CODE_SIGN_STYLE 是带引号的：CODE_SIGN_STYLE = "Manual";
+          grep -Fq 'CODE_SIGN_STYLE = "Manual";' "$PBXPROJ" \
+            || { echo "::error::Xcode 工程不是 Manual 签名；请检查 iOS 预设的 provisioning_profile_uuid_release / specifier_release"; exit 1; }
+
+          SCHEME=$(xcodebuild -project "$EXPORT_PATH" -list 2>/dev/null | awk '
+            /^[[:space:]]*Schemes:/ { found=1; next }
+            found && NF { print $1; exit }
+          ')
+          if [ -z "$SCHEME" ]; then
+            SCHEME="$EXPORT_NAME"
+            echo "::warning::未能从 xcodebuild -list 读取 scheme，回退为 ${SCHEME}"
+          fi
+
+          {
+            echo "XCODEPROJ=$(pwd)/${EXPORT_PATH}"
+            echo "XCODE_SCHEME=${SCHEME}"
+            echo "ARCHIVE_PATH=$(pwd)/build/ios/${EXPORT_NAME}.xcarchive"
+            echo "APP_BUNDLE_DIR=$(pwd)/build/ios/${EXPORT_NAME}"
+          } >> "$GITHUB_ENV"
+
+          echo "Xcode scheme：${SCHEME}"
+
+      # ----------------------------------------------------------------------
+      # 10. 修正 generated Info.plist
+      #     - 强制横屏（左/右）
+      #     - iPad 全屏，避免分屏导致 16:9 布局被压缩
+      #     - 删除空的权限说明，避免 App Store 校验警告
+      # ----------------------------------------------------------------------
+      - name: 修正 Info.plist（横屏 / 权限）
+        shell: bash
+        run: |
+          set -euo pipefail
+          INFO_PLIST=$(find "$APP_BUNDLE_DIR" -maxdepth 1 -name '*-Info.plist' | head -n1)
+          [ -n "$INFO_PLIST" ] || { echo "::error::找不到生成的 Info.plist"; exit 1; }
+
+          python3 - "$INFO_PLIST" <<'PY'
+          import plistlib
+          import sys
+
+          path = sys.argv[1]
+          with open(path, 'rb') as f:
+              info = plistlib.load(f)
+
+          landscape = [
+              'UIInterfaceOrientationLandscapeLeft',
+              'UIInterfaceOrientationLandscapeRight',
+          ]
+          info['UISupportedInterfaceOrientations'] = landscape
+          info['UISupportedInterfaceOrientations~ipad'] = landscape
+          info['UIRequiresFullScreen'] = True
+          info['UIStatusBarHidden'] = True
+          info['UIViewControllerBasedStatusBarAppearance'] = False
+
+          # 本应用不需要相机/麦克风/相册；删掉 Godot 模板里的空字符串权限说明。
+          for key in (
+              'NSCameraUsageDescription',
+              'NSMicrophoneUsageDescription',
+              'NSPhotoLibraryUsageDescription',
+              'NSPhotoLibraryAddUsageDescription',
+          ):
+              if not info.get(key):
+                  info.pop(key, None)
+
+          with open(path, 'wb') as f:
+              plistlib.dump(info, f, sort_keys=False)
+
+          print(f'Info.plist 已修正：{path}')
+          print('屏幕方向：LandscapeLeft / LandscapeRight')
+          print('UIRequiresFullScreen：True')
+          PY
+
+          echo "== Info.plist 关键字段 =="
+          /usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$INFO_PLIST"
+          /usr/libexec/PlistBuddy -c 'Print :UISupportedInterfaceOrientations~ipad' "$INFO_PLIST" || true
+
+      # ----------------------------------------------------------------------
+      # 11. 检查图标、PCK 资源体积
+      # ----------------------------------------------------------------------
+      - name: 检查图标与资源
+        shell: bash
+        run: |
+          set -euo pipefail
+          ICONSET=$(find "$APP_BUNDLE_DIR" -type d -name 'AppIcon.appiconset' | head -n1)
+          [ -n "$ICONSET" ] || { echo "::error::找不到 AppIcon.appiconset，Xcode 归档会失败"; exit 1; }
+          ICON_COUNT=$(find "$ICONSET" -maxdepth 1 -name '*.png' | wc -l | tr -d ' ')
+          echo "AppIcon PNG 数量：${ICON_COUNT}"
+          [ "$ICON_COUNT" -ge 1 ] || { echo "::error::AppIcon.appiconset 为空，请在 iOS 预设中配置 icons/icon_1024x1024"; exit 1; }
+
+          PCK=$(find "$APP_BUNDLE_DIR" -maxdepth 1 -name '*.pck' | head -n1)
+          [ -n "$PCK" ] && [ -s "$PCK" ] || { echo "::error::找不到 data pck，词库/音频没有打进包"; exit 1; }
+          echo "PCK 大小：$(du -h "$PCK" | awk '{print $1}')"
+
+          SOURCE_ICON="${PROJECT_DIR}/assets/branding/demulan-emblem-v17.png"
+          if [ -f "$SOURCE_ICON" ]; then
+            echo "源图标尺寸："
+            sips -g pixelWidth -g pixelHeight "$SOURCE_ICON" | tail -n 2
+            WIDTH=$(sips -g pixelWidth "$SOURCE_ICON" | awk '/pixelWidth/{print $2}')
+            if [ "${WIDTH:-0}" -lt 1024 ]; then
+              echo "::warning::源图标只有 ${WIDTH}px，Godot 会插值到 1024px。建议换成 1024x1024 源图，否则 iPad 主屏图标会发虚。"
+              echo "> ⚠️ 源图标只有 ${WIDTH}px，已插值到 1024px；建议补一张 1024x1024 图标。" >> "$GITHUB_STEP_SUMMARY"
+            fi
+          fi
+
+      # ----------------------------------------------------------------------
+      # 12. 生成 ExportOptions.plist
+      # ----------------------------------------------------------------------
+      - name: 生成 ExportOptions.plist
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - "$RUNNER_TEMP/ExportOptions.plist" <<'PY'
+          import os
+          import plistlib
+          import sys
+
+          method_map = {
+              'app-store': 'app-store-connect',
+              'ad-hoc': 'release-testing',
+              'development': 'debugging',
+              'enterprise': 'enterprise',
+          }
+          method = os.environ['EXPORT_METHOD']
+          options = {
+              'method': method_map[method],
+              'teamID': os.environ['APPLE_TEAM_ID'],
+              'signingStyle': 'manual',
+              'provisioningProfiles': {
+                  os.environ['BUNDLE_ID']: os.environ['PROFILE_UUID'],
+              },
+              'compileBitcode': False,
+              'stripSwiftSymbols': True,
+              'destination': 'export',
+              'manageAppVersionAndBuildNumber': False,
+              'uploadSymbols': False,
+          }
+          with open(sys.argv[1], 'wb') as f:
+              plistlib.dump(options, f, sort_keys=False)
+          print(f'ExportOptions: method={options["method"]}, teamID={options["teamID"]}')
+          PY
+          plutil -p "$RUNNER_TEMP/ExportOptions.plist"
+
+      # ----------------------------------------------------------------------
+      # 13. Xcode archive
+      # ----------------------------------------------------------------------
+      - name: Xcode 归档（Archive）
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo "开始 archive：scheme=${XCODE_SCHEME}"
+          xcodebuild \
+            -project "$XCODEPROJ" \
+            -scheme "$XCODE_SCHEME" \
+            -configuration Release \
+            -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
+            -archivePath "$ARCHIVE_PATH" \
+            -derivedDataPath "$RUNNER_TEMP/DerivedData" \
+            -quiet \
+            CODE_SIGN_STYLE=Manual \
+            DEVELOPMENT_TEAM="$APPLE_TEAM_ID" \
+            CODE_SIGN_IDENTITY="$SIGN_IDENTITY" \
+            PROVISIONING_PROFILE_SPECIFIER="$SIGN_PROFILE_NAME" \
+            PROVISIONING_PROFILE="$PROFILE_UUID" \
+            PRODUCT_BUNDLE_IDENTIFIER="$BUNDLE_ID" \
+            TARGETED_DEVICE_FAMILY="$TARGETED_DEVICE_FAMILY" \
+            IPHONEOS_DEPLOYMENT_TARGET=13.0 \
+            ONLY_ACTIVE_ARCH=NO \
+            ARCHS=arm64 \
+            SWIFT_VERSION=5.0 \
+            ENABLE_USER_SCRIPT_SANDBOXING=NO \
+            CODE_SIGNING_REQUIRED=YES \
+            CODE_SIGNING_ALLOWED=YES \
+            archive 2>&1 | tee "$RUNNER_TEMP/xcode_archive.log"
+
+          [ -d "$ARCHIVE_PATH" ] || { echo "::error::没有生成 xcarchive"; exit 1; }
+          APP_PATH=$(find "$ARCHIVE_PATH/Products/Applications" -maxdepth 1 -name '*.app' | head -n1)
+          [ -n "$APP_PATH" ] || { echo "::error::xcarchive 中没有 .app"; exit 1; }
+
+          echo "== 归档产物签名 =="
+          codesign -dv --verbose=4 "$APP_PATH" 2>&1 | tee "$RUNNER_TEMP/codesign_archive.log"
+          codesign --verify --deep --strict --verbose=2 "$APP_PATH"
+
+          BINARY=$(find "$APP_PATH" -maxdepth 1 -type f -perm -111 | head -n1)
+          [ -n "$BINARY" ] || { echo "::error::找不到可执行文件"; exit 1; }
+          echo "== 架构 =="
+          lipo -info "$BINARY"
+
+          echo "APP_PATH=$APP_PATH" >> "$GITHUB_ENV"
+
+      # ----------------------------------------------------------------------
+      # 14. 导出 IPA（失败时回退为 Payload 直接压缩）
+      # ----------------------------------------------------------------------
+      - name: 导出 IPA
+        shell: bash
+        run: |
+          set -euo pipefail
+          IPA_DIR="$GITHUB_WORKSPACE/build/ipa"
+          mkdir -p "$IPA_DIR"
+          rm -f "$IPA_DIR"/*.ipa "$IPA_DIR"/SHA256SUMS.txt
+
+          set +e
+          xcodebuild \
+            -exportArchive \
+            -archivePath "$ARCHIVE_PATH" \
+            -exportOptionsPlist "$RUNNER_TEMP/ExportOptions.plist" \
+            -exportPath "$IPA_DIR" \
+            2>&1 | tee "$RUNNER_TEMP/xcode_export.log"
+          EXPORT_STATUS=${PIPESTATUS[0]}
+          set -e
+
+          if [ "$EXPORT_STATUS" -ne 0 ]; then
+            echo "::warning::xcodebuild -exportArchive 失败，回退为 Payload 直接压缩。请查看 xcode_export.log。"
+            rm -rf "$RUNNER_TEMP/manual_ipa"
+            mkdir -p "$RUNNER_TEMP/manual_ipa/Payload"
+            cp -R "$APP_PATH" "$RUNNER_TEMP/manual_ipa/Payload/"
+            (cd "$RUNNER_TEMP/manual_ipa" && zip -qry "$IPA_DIR/${EXPORT_NAME}.ipa" Payload)
+          fi
+
+          IPA=$(find "$IPA_DIR" -maxdepth 1 -name '*.ipa' | head -n1)
+          [ -n "$IPA" ] || { echo "::error::没有生成 IPA"; exit 1; }
+
+          VERSION=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$APP_PATH/Info.plist" 2>/dev/null || echo "1.0")
+          BUILD_NUMBER=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$APP_PATH/Info.plist" 2>/dev/null || echo "1")
+          FINAL_IPA="$IPA_DIR/${EXPORT_NAME}-${VERSION}-${BUILD_NUMBER}-${GITHUB_RUN_NUMBER}.ipa"
+          mv "$IPA" "$FINAL_IPA"
+
+          echo "IPA 路径：$FINAL_IPA"
+          echo "IPA 大小：$(du -h "$FINAL_IPA" | awk '{print $1}')"
+          echo "IPA_PATH=$FINAL_IPA" >> "$GITHUB_ENV"
+
+      # ----------------------------------------------------------------------
+      # 15. 校验 IPA：Bundle ID、描述文件、签名、横屏、arm64、资源
+      # ----------------------------------------------------------------------
+      - name: 校验 IPA
+        shell: bash
+        run: |
+          set -euo pipefail
+          CHECK_DIR="$RUNNER_TEMP/ipa_check"
+          rm -rf "$CHECK_DIR"
+          mkdir -p "$CHECK_DIR"
+          unzip -q "$IPA_PATH" -d "$CHECK_DIR"
+
+          CHECK_APP=$(find "$CHECK_DIR/Payload" -maxdepth 1 -name '*.app' | head -n1)
+          [ -n "$CHECK_APP" ] || { echo "::error::IPA 中没有 Payload/*.app"; exit 1; }
+
+          echo "== IPA 内 Info.plist =="
+          /usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$CHECK_APP/Info.plist"
+          /usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$CHECK_APP/Info.plist" || true
+          /usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$CHECK_APP/Info.plist" || true
+
+          python3 - "$CHECK_APP/Info.plist" "$BUNDLE_ID" "$TARGETED_DEVICE_FAMILY" <<'PY'
+          import plistlib
+          import sys
+
+          info_path, bundle_id, family = sys.argv[1:4]
+          with open(info_path, 'rb') as f:
+              info = plistlib.load(f)
+
+          errors = []
+          if info.get('CFBundleIdentifier') != bundle_id:
+              errors.append(f'CFBundleIdentifier={info.get("CFBundleIdentifier")!r}，期望 {bundle_id!r}')
+          if 'iPhoneOS' not in (info.get('CFBundleSupportedPlatforms') or []):
+              errors.append('CFBundleSupportedPlatforms 不包含 iPhoneOS')
+          if info.get('MinimumOSVersion') is None:
+              errors.append('缺少 MinimumOSVersion')
+
+          families = info.get('UIDeviceFamily') or []
+          if int(family) == 1 and 2 not in families:
+              errors.append(f'UIDeviceFamily={families}，不是 iPad 应用')
+          if int(family) == 2 and 2 not in families:
+              errors.append(f'UIDeviceFamily={families}，不包含 iPad')
+
+          orientations = info.get('UISupportedInterfaceOrientations~ipad') or info.get('UISupportedInterfaceOrientations') or []
+          if 'UIInterfaceOrientationLandscapeLeft' not in orientations or 'UIInterfaceOrientationLandscapeRight' not in orientations:
+              errors.append(f'iPad 方向不是横屏左右：{orientations}')
+          if any('Portrait' in item for item in orientations):
+              errors.append(f'iPad 方向仍包含竖屏：{orientations}')
+
+          if errors:
+              print('\n'.join('ERROR: ' + e for e in errors), file=sys.stderr)
+              sys.exit(1)
+
+          print(f'Info.plist 校验通过：Bundle={bundle_id}, Family={families}, MinOS={info.get("MinimumOSVersion")}')
+          print(f'横屏方向：{orientations}')
+          PY
+
+          echo "== 内嵌描述文件 =="
+          [ -f "$CHECK_APP/embedded.mobileprovision" ] || { echo "::error::IPA 中没有 embedded.mobileprovision"; exit 1; }
+          security cms -D -i "$CHECK_APP/embedded.mobileprovision" > "$RUNNER_TEMP/ipa_profile.plist"
+          EMBEDDED_UUID=$(/usr/libexec/PlistBuddy -c 'Print :UUID' "$RUNNER_TEMP/ipa_profile.plist")
+          [ "$EMBEDDED_UUID" = "$PROFILE_UUID" ] \
+            || { echo "::error::IPA 内描述文件 UUID=${EMBEDDED_UUID}，期望 ${PROFILE_UUID}"; exit 1; }
+          echo "内嵌描述文件 UUID：${EMBEDDED_UUID}"
+
+          echo "== IPA 签名 =="
+          codesign -dv --verbose=4 "$CHECK_APP" 2>&1 | tee "$RUNNER_TEMP/codesign_ipa.log"
+          codesign --verify --deep --strict --verbose=2 "$CHECK_APP"
+
+          BINARY=$(find "$CHECK_APP" -maxdepth 1 -type f -perm -111 | head -n1)
+          [ -n "$BINARY" ] || { echo "::error::IPA 中找不到可执行文件"; exit 1; }
+          lipo -info "$BINARY" | tee "$RUNNER_TEMP/lipo_ipa.log"
+          grep -qi 'arm64' "$RUNNER_TEMP/lipo_ipa.log" || { echo "::error::可执行文件不是 arm64"; exit 1; }
+
+          PCK=$(find "$CHECK_APP" -maxdepth 1 -name '*.pck' | head -n1)
+          [ -n "$PCK" ] && [ -s "$PCK" ] || { echo "::error::IPA 中没有 data pck"; exit 1; }
+
+          shasum -a 256 "$IPA_PATH" | tee "$(dirname "$IPA_PATH")/SHA256SUMS.txt"
+
+          VERSION=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$CHECK_APP/Info.plist" 2>/dev/null || echo "")
+          BUILD_NUMBER=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$CHECK_APP/Info.plist" 2>/dev/null || echo "")
+          IPA_SIZE=$(du -h "$IPA_PATH" | awk '{print $1}')
+          PCK_SIZE=$(du -h "$PCK" | awk '{print $1}')
+
+          {
+            echo "### IPA 产物"
+            echo
+            echo "| 项目 | 值 |"
+            echo "| --- | --- |"
+            echo "| 文件 | \`$(basename "$IPA_PATH")\` |"
+            echo "| 大小 | \`${IPA_SIZE}\` |"
+            echo "| 版本 | \`${VERSION} (${BUILD_NUMBER})\` |"
+            echo "| Bundle ID | \`${BUNDLE_ID}\` |"
+            echo "| Team ID | \`${APPLE_TEAM_ID}\` |"
+            echo "| 描述文件 | \`${PROFILE_NAME}\` |"
+            echo "| 描述文件 UUID | \`${PROFILE_UUID}\` |"
+            echo "| 导出方式 | \`${EXPORT_METHOD}\` |"
+            echo "| 签名证书 | \`${SIGN_IDENTITY}\` |"
+            echo "| 资源包 | \`${PCK_SIZE}\` |"
+            echo
+            echo "> ✅ **离线独立运行：** 玩法逻辑内置于 App，无需 Node.js、局域网或外部服务。"
+            echo
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      # ----------------------------------------------------------------------
+      # 16. 打包 dSYM（用于后续崩溃符号化）
+      # ----------------------------------------------------------------------
+      - name: 打包 dSYM
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ -d "$ARCHIVE_PATH/dSYMs" ]; then
+            ditto -c -k --sequesterRsrc --keepParent \
+              "$ARCHIVE_PATH/dSYMs" \
+              "$GITHUB_WORKSPACE/build/ipa/${EXPORT_NAME}-dSYMs.zip"
+            echo "dSYM 已打包。"
+          else
+            echo "没有 dSYMs 目录，跳过。"
+          fi
+
+      # ----------------------------------------------------------------------
+      # 17. 上传 IPA 作为 workflow 产物
+      # ----------------------------------------------------------------------
+      - name: 上传 IPA 产物
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ env.EXPORT_NAME }}-iOS-IPA-${{ github.run_number }}
+          path: |
+            build/ipa/*.ipa
+            build/ipa/*.zip
+            build/ipa/SHA256SUMS.txt
+          if-no-files-found: error
+          retention-days: 30
+          compression-level: 0
+
+      # ----------------------------------------------------------------------
+      # 18. 失败时上传日志，方便在 Windows 上直接下载排查
+      # ----------------------------------------------------------------------
+      - name: 上传构建日志（失败时）
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ios-build-logs-${{ github.run_number }}
+          path: |
+            ${{ runner.temp }}/godot_import.log
+            ${{ runner.temp }}/godot_export.log
+            ${{ runner.temp }}/xcode_archive.log
+            ${{ runner.temp }}/xcode_export.log
+            ${{ runner.temp }}/codesign_archive.log
+            ${{ runner.temp }}/codesign_ipa.log
+          if-no-files-found: ignore
+          retention-days: 7
+
+      # ----------------------------------------------------------------------
+      # 19. 清理签名材料（无论成功失败都执行）
+      # ----------------------------------------------------------------------
+      - name: 清理签名材料
+        if: always()
+        shell: bash
+        run: |
+          set +e
+          KEYCHAIN_PATH="${KEYCHAIN_PATH:-$RUNNER_TEMP/app-signing.keychain-db}"
+          security delete-keychain "$KEYCHAIN_PATH" 2>/dev/null || true
+          rm -f \
+            "$RUNNER_TEMP/build_certificate.p12" \
+            "$RUNNER_TEMP/build_profile.mobileprovision" \
+            "$RUNNER_TEMP/build_profile.plist" \
+            "$RUNNER_TEMP/ipa_profile.plist" \
+            "$RUNNER_TEMP/ExportOptions.plist"
+          if [ -n "${PROFILE_UUID:-}" ]; then
+            rm -f "$HOME/Library/MobileDevice/Provisioning Profiles/${PROFILE_UUID}.mobileprovision"
+            rm -f "$HOME/Library/Developer/Xcode/UserData/Provisioning Profiles/${PROFILE_UUID}.mobileprovision"
+          fi
+          echo "签名材料已清理。"
