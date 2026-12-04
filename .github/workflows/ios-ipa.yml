@@ -77,7 +77,9 @@ env:
 jobs:
   build:
     name: Godot → Xcode → IPA
-    runs-on: macos-15
+    # macos-15 默认调度到 arm64（M 系列）机型，容量紧张时任务会长时间排队并被取消；
+    # 这里固定使用 Intel 机型，避免 “job was not acquired by runner” 失败。
+    runs-on: macos-15-intel
     timeout-minutes: 90
 
     steps:
