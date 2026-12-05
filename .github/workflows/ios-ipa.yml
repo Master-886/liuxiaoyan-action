@@ -779,6 +779,7 @@ jobs:
           [ -n "$INFO_PLIST" ] || { echo "::error::找不到生成的 Info.plist"; exit 1; }
 
           python3 - "$INFO_PLIST" <<'PY'
+          import os
           import plistlib
           import sys
 
@@ -796,6 +797,11 @@ jobs:
           info['UIStatusBarHidden'] = True
           info['UIViewControllerBasedStatusBarAppearance'] = False
 
+          # 构建号使用 CI 运行号，安装后可用 apps list 直接确认设备上是哪一次构建。
+          run_number = os.environ.get('GITHUB_RUN_NUMBER', '').strip()
+          if run_number.isdigit():
+              info['CFBundleVersion'] = run_number
+
           # 本应用不需要相机/麦克风/相册；删掉 Godot 模板里的空字符串权限说明。
           for key in (
               'NSCameraUsageDescription',
@@ -810,12 +816,14 @@ jobs:
               plistlib.dump(info, f, sort_keys=False)
 
           print(f'Info.plist 已修正：{path}')
+          print(f'CFBundleVersion：{info.get("CFBundleVersion")}')
           print('屏幕方向：LandscapeLeft / LandscapeRight')
           print('UIRequiresFullScreen：True')
           PY
 
           echo "== Info.plist 关键字段 =="
           /usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$INFO_PLIST"
+          /usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$INFO_PLIST"
           /usr/libexec/PlistBuddy -c 'Print :UISupportedInterfaceOrientations~ipad' "$INFO_PLIST" || true
 
       # ----------------------------------------------------------------------

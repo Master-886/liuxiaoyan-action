@@ -24,11 +24,17 @@ var orientation_paused=false
 static func phone_window(window) -> bool:
 	var sz:Vector2i=window.size
 	# 平板（iPad 4:3、Android 平板 16:10）使用与 Windows 完全一致的桌面界面；
-	# 手机（16:9 及以上）继续走手机布局。用长边/短边比判断，避免 iOS 屏幕尺寸不随旋转变化。
+	# 手机（16:9 及以上）继续走手机布局。
+	# 先按型号判断，避免 iOS 上 screen_get_size()/window.size 在旋转后取值不一致；
+	# 型号不可识别时再按长边/短边比兜底（平板 < 1.7，手机 >= 1.7）。
 	if OS.has_feature("android") or OS.has_feature("ios"):
+		var model:=OS.get_model_name().to_lower()
+		if model.begins_with("ipad"):return false
+		if model.begins_with("iphone") or model.begins_with("ipod"):return true
 		var screen:=DisplayServer.screen_get_size()
 		var ref:=screen if screen.x>0 and screen.y>0 else sz
-		return float(maxi(ref.x,ref.y))<=float(mini(ref.x,ref.y))*1.7
+		if ref.x<=0 or ref.y<=0:return true
+		return float(maxi(ref.x,ref.y))/float(mini(ref.x,ref.y))>=1.7
 	return sz.x<float(sz.y)*1.2 or (sz.y<600 and sz.x<1100) or OS.get_cmdline_user_args().has("--mobile-qa") or (OS.has_feature("web") and bool(JavaScriptBridge.eval("window.WordToyMobile || matchMedia('(pointer:coarse)').matches")))
 
 func sync(h) -> bool:
