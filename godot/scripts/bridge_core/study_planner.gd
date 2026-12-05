@@ -792,16 +792,18 @@ func _is_choice(mode: String) -> bool:
 
 # ---------- 词书数据 ----------
 
+# 词书随包发布在 res://assets/wordbooks（.json.txt 后缀用于绕过资源导入器），
+# 不要再读 res://data/books —— 该目录带 .gdignore，导出包里并不存在。
 func _books() -> Array:
 	if _catalog == null:
-		var raw: Variant = _read_json("res://data/books/catalog.json")
+		var raw: Variant = _read_json("res://assets/wordbooks/catalog.json.txt")
 		_catalog = raw if raw is Array else []
 	return _catalog
 
 
 func _pool(book_id: String) -> Array:
 	if not _pools.has(book_id):
-		var raw: Variant = _read_json("res://data/books/%s.json" % book_id)
+		var raw: Variant = _read_json("res://assets/wordbooks/%s.json.txt" % book_id)
 		_pools[book_id] = raw if raw is Array else []
 	return _pools[book_id]
 

@@ -844,6 +844,31 @@ jobs:
           echo "PCK 路径：${PCK}"
           echo "PCK 大小：$(du -h "$PCK" | awk '{print $1}')"
 
+          # 词库是 .json.txt 非资源文件，必须真正写进 PCK；只检查 pck 存在不够。
+          # 直接拿源文件前 256 字节去 PCK 里逐字节比对，避免误判“文件路径在脚本常量里”。
+          python3 - "$PCK" "${PROJECT_DIR}/assets/wordbooks" <<'PY'
+          import pathlib
+          import sys
+
+          pck = pathlib.Path(sys.argv[1]).read_bytes()
+          src = pathlib.Path(sys.argv[2])
+          books = sorted(src.glob('*.json.txt'))
+          if not books:
+              print('::error::源码中找不到 assets/wordbooks/*.json.txt')
+              sys.exit(1)
+          missing = []
+          for book in books:
+              probe = book.read_bytes()[:256]
+              if not probe or probe not in pck:
+                  missing.append(book.name)
+          if missing:
+              print('::error::词库未打进 PCK：' + ', '.join(missing))
+              sys.exit(1)
+          print(f'词库校验通过：{len(books)} 个词库文件均已打包进 PCK')
+          PY
+
+          echo "> ✅ 已校验 $(( $(find "${PROJECT_DIR}/assets/wordbooks" -name '*.json.txt' | wc -l | tr -d ' ') )) 个词库文件打包进 PCK" >> "$GITHUB_STEP_SUMMARY"
+
           SOURCE_ICON="${PROJECT_DIR}/assets/branding/demulan-emblem-v17.png"
           if [ -f "$SOURCE_ICON" ]; then
             echo "源图标尺寸："
