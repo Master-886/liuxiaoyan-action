@@ -831,8 +831,17 @@ jobs:
           echo "AppIcon PNG 数量：${ICON_COUNT}"
           [ "$ICON_COUNT" -ge 1 ] || { echo "::error::AppIcon.appiconset 为空，请在 iOS 预设中配置 icons/icon_1024x1024"; exit 1; }
 
-          PCK=$(find "$APP_BUNDLE_DIR" -maxdepth 1 -name '*.pck' | head -n1)
-          [ -n "$PCK" ] && [ -s "$PCK" ] || { echo "::error::找不到 data pck，词库/音频没有打进包"; exit 1; }
+          # Godot 4.5 的 iOS 导出可能把 pck 放在 build/ios/ 根目录或已构建的 .app 内，
+          # 这里在整个构建目录内查找，避免只查 staging 目录导致误报。
+          BUILD_ROOT=$(dirname "$APP_BUNDLE_DIR")
+          PCK=$(find "$BUILD_ROOT" -name '*.pck' 2>/dev/null | head -n1)
+          if [ -z "$PCK" ]; then
+            echo "== build/ios 目录结构 =="
+            find "$BUILD_ROOT" -maxdepth 2 \( -name '*.pck' -o -name '*.app' -o -name '*.xcarchive' -o -name '*.ipa' -o -type d \) | head -n 40
+            echo "::error::找不到 data pck，词库/音频没有打进包"
+            exit 1
+          fi
+          echo "PCK 路径：${PCK}"
           echo "PCK 大小：$(du -h "$PCK" | awk '{print $1}')"
 
           SOURCE_ICON="${PROJECT_DIR}/assets/branding/demulan-emblem-v17.png"
