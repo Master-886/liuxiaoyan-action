@@ -357,7 +357,7 @@ jobs:
 
           # 7.5 解析 mobileprovision，并做严格校验
           security cms -D -i "$PROFILE_PATH" > "$PROFILE_PLIST"
-          python3 - "$PROFILE_PLIST" "$APPLE_TEAM_ID" "$BUNDLE_ID" "$GITHUB_ENV" <<'PY'
+          python3 - "$PROFILE_PLIST" "$APPLE_TEAM_ID" "$BUNDLE_ID" "$GITHUB_ENV" "$RUNNER_TEMP/profile.env" <<'PY'
           import datetime
           import hashlib
           import json
@@ -365,7 +365,7 @@ jobs:
           import plistlib
           import sys
 
-          plist_path, team_id, bundle_id, github_env = sys.argv[1:5]
+          plist_path, team_id, bundle_id, github_env, step_env = sys.argv[1:6]
           with open(plist_path, 'rb') as f:
               profile = plistlib.load(f)
 
@@ -426,14 +426,22 @@ jobs:
               print('\n'.join('ERROR: ' + e for e in errors), file=sys.stderr)
               sys.exit(1)
 
+          # GITHUB_ENV 只在后续 step 生效，当前 step 需要另外 source 一份
+          step_values = {
+              'PROFILE_UUID': uuid,
+              'PROFILE_NAME': name,
+              'PROFILE_APP_ID': app_id,
+              'PROFILE_METHOD': method,
+              'PROFILE_EXPIRATION': expiration.isoformat(),
+              'PROFILE_DEVICE_COUNT': str(len(devices)),
+              'PROFILE_CERT_SHAS': ' '.join(cert_shas),
+          }
           with open(github_env, 'a', encoding='utf-8') as f:
-              f.write(f'PROFILE_UUID={uuid}\n')
-              f.write(f'PROFILE_NAME={name}\n')
-              f.write(f'PROFILE_APP_ID={app_id}\n')
-              f.write(f'PROFILE_METHOD={method}\n')
-              f.write(f'PROFILE_EXPIRATION={expiration.isoformat()}\n')
-              f.write(f'PROFILE_DEVICE_COUNT={len(devices)}\n')
-              f.write('PROFILE_CERT_SHAS=' + ' '.join(cert_shas) + '\n')
+              for key, value in step_values.items():
+                  f.write(f'{key}={value}\n')
+          with open(step_env, 'w', encoding='utf-8') as f:
+              for key, value in step_values.items():
+                  f.write(f"{key}='{value}'\n")
 
           print(f'描述文件：{name}')
           print(f'UUID：{uuid}')
@@ -444,6 +452,10 @@ jobs:
           print(f'已注册设备数：{len(devices)}')
           print(f'描述文件内证书数：{len(cert_shas)}')
           PY
+
+          # 当前 step 内使用同一份解析结果（GITHUB_ENV 对当前 step 不可见）
+          # shellcheck disable=SC1090
+          source "$RUNNER_TEMP/profile.env"
 
           # 7.6 选择签名证书
           IDENTITIES=$(security find-identity -v -p codesigning "$KEYCHAIN_PATH")
